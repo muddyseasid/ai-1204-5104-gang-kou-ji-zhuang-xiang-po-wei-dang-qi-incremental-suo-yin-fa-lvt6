@@ -26,6 +26,10 @@
 3. **CAS 世代指针原子切换不变式**：`active_pointer.lock_version` 单调递增，任何携带过期 `expected_lock_version` 的发布、回滚、撤船或合并操作必须抛出 `EpochConflictError` 并回滚整个 SQLite WAL 事务。
 4. **拼批检索不变式**：`search_single(q)` 与 `search_batch([..., q, ...])` 对查询 `q` 返回的命中顺序、`fused_score` 与 `calibrated_prob` 逐位一致。
 5. **可泊窗口守恒与零僵尸泊位不变式**：活跃世代满足 `live_slots == metadata.slot_count == segment.doc_count == search_reachable_live` 且 `ghost_berth_count == 0`。
+6. **可泊门槛不变式**：带目标时间窗的检索请求中，只有与目标窗有效重合 `>= window_policy.min_duration_minutes`（默认 30 分钟）的档期才可进入结果；擦边 1 秒的档期一律不算可泊。
+7. **覆盖分层排序不变式**：过门槛但重合率 `< search_policy.full_window_coverage_ratio`（默认 0.5）的短档，无论其余特征多强，均不得排在重合率 `>=` 该阈值的整段命中之前。
+8. **码头分散不变式**：结果序列中任一码头连续出现不得超过 `search_policy.quay_dispersion_max_run`（默认 2）个槽位；当存在其他码头的过门槛候选时必须为它们留出前列名额。
+9. **检索缓存失效不变式**：检索结果按 `(active_epoch_id, lock_version, 规范化查询)` 缓存；任何发布、定向撤船、封港回滚或墓碑合并推进 `lock_version` 后旧命中即作废，再查必须反映最新档期，杜绝返回上游更新或撤船前的陈旧命中。
 
 ## 2. SQLite WAL 表结构
 

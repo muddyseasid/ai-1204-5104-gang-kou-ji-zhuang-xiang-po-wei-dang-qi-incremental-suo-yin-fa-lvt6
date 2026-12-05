@@ -46,6 +46,10 @@ DEFAULT_TERMINAL_CONFIG: dict[str, Any] = {
         "window_overlap": 0.10,
     },
     "softmax_temperature": 1.0,
+    "search_policy": {
+        "full_window_coverage_ratio": 0.5,
+        "quay_dispersion_max_run": 2,
+    },
     "compaction": {
         "retain_recent_epochs": 4,
         "tombstone_ratio_trigger": 0.20,
@@ -79,6 +83,8 @@ class TerminalIndexConfig:
     weight_reefer: float
     weight_window: float
     softmax_temperature: float
+    search_full_window_coverage_ratio: float
+    search_quay_dispersion_max_run: int
     retain_recent_epochs: int
     tombstone_ratio_trigger: float
     voucher_signing_salt: str
@@ -94,6 +100,7 @@ class TerminalIndexConfig:
         bm25 = {**DEFAULT_TERMINAL_CONFIG["bm25"], **(merged.get("bm25") or {})}
         weights = {**DEFAULT_TERMINAL_CONFIG["fusion_weights"], **(merged.get("fusion_weights") or {})}
         comp = {**DEFAULT_TERMINAL_CONFIG["compaction"], **(merged.get("compaction") or {})}
+        search_pol = {**DEFAULT_TERMINAL_CONFIG["search_policy"], **(merged.get("search_policy") or {})}
         return cls(
             terminal_id=str(merged["terminal_id"]),
             terminal_name=str(merged["terminal_name"]),
@@ -118,6 +125,10 @@ class TerminalIndexConfig:
             weight_reefer=float(weights["reefer_headroom"]),
             weight_window=float(weights["window_overlap"]),
             softmax_temperature=max(1e-6, float(merged.get("softmax_temperature", 1.0))),
+            search_full_window_coverage_ratio=min(
+                1.0, max(0.0, float(search_pol["full_window_coverage_ratio"]))
+            ),
+            search_quay_dispersion_max_run=max(1, int(search_pol["quay_dispersion_max_run"])),
             retain_recent_epochs=max(1, int(comp["retain_recent_epochs"])),
             tombstone_ratio_trigger=float(comp["tombstone_ratio_trigger"]),
             voucher_signing_salt=str(merged.get("voucher_signing_salt", "CNSHA-BERTH-EPOCH-V1")),

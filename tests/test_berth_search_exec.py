@@ -202,6 +202,187 @@ class TestBerthSearchExec(unittest.TestCase):
         self.assertEqual(resp.active_epoch_id, 1)
         self.assertEqual(len(resp.responses), 0)
 
+    def _publish(self, tag: str, slots: list[BerthSlotSpec]) -> None:
+        self.catalog.publish_epoch(tag, slots, self.seg_svc.build_segment(slots).snapshot)
+
+    def test_short_overlap_below_work_threshold_is_not_a_berth_option(self) -> None:
+        """TRAP-55: 有效重合不足最低作业时长（30 分钟）的门槛档期（含擦边 1 秒）不得算可泊结果。"""
+        slots = [
+            _slot("SLOT-TARGET", quay="Q1", berth="B01", start_ts="2026-12-04T08:00:00Z", end_ts="2026-12-04T16:00:00Z"),
+            _slot("SLOT-EDGE-1S", quay="Q1", berth="B02", imo="IMO9811002", start_ts="2026-12-04T08:00:00Z", end_ts="2026-12-04T08:00:01Z"),
+            _slot("SLOT-EDGE-29M", quay="Q1", berth="B03", imo="IMO9811003", start_ts="2026-12-04T08:00:00Z", end_ts="2026-12-04T08:29:00Z"),
+            _slot("SLOT-EDGE-30M", quay="Q1", berth="B04", imo="IMO9811004", start_ts="2026-12-04T08:00:00Z", end_ts="2026-12-04T08:30:00Z"),
+        ]
+        self._publish("v-threshold", slots)
+        q = BerthSearchQuery(
+            query_id="Q-THRESHOLD",
+            required_draft_m=10.0,
+            min_cranes=1,
+            require_ukc_margin=False,
+            window_start_utc="2026-12-04T08:00:00Z",
+            window_end_utc="2026-12-04T12:00:00Z",
+            top_k=10,
+        )
+        resp = self.search.search_single(q)
+        keys = {h.slot_key for h in resp.hits}
+        self.assertNotIn("SLOT-EDGE-1S", keys)
+        self.assertNotIn("SLOT-EDGE-29M", keys)
+        self.assertEqual(keys, {"SLOT-TARGET", "SLOT-EDGE-30M"})
+        for hit in resp.hits:
+            self.assertGreaterEqual(hit.scores.window_overlap_seconds, 30 * 60)
+
+    def test_short_covering_slot_never_outranks_full_coverage_segment(self) -> None:
+        """TRAP-56: 覆盖不足目标窗一半的短档即使其它特征更强，也不得排在重合充分的整段前。"""
+        slots = [
+            # 整段覆盖目标窗 [08:00, 12:00) 的深水大泊位（其它特征也强）
+            _slot(
+                "SLOT-FULL-COVER", quay="Q1", berth="B01",
+                start_ts="2026-12-04T06:00:00Z", end_ts="2026-12-04T14:00:00Z",
+                draft_m=18.0, cranes=9, reefer=900, tags=("ulcv", "reefer"),
+            ),
+            # 仅覆盖目标窗 40%（08:00-09:36）的短档，其余特征被刻意抬高到接近满分
+            _slot(
+                "SLOT-SHORT-PARTIAL", quay="Q2", berth="B05", imo="IMO9811002",
+                start_ts="2026-12-04T08:00:00Z", end_ts="2026-12-04T09:36:00Z",
+                draft_m=17.0, cranes=10, reefer=1200, tags=("ulcv", "reefer"),
+            ),
+        ]
+        self._publish("v-coverage-tier", slots)
+        q = BerthSearchQuery(
+            query_id="Q-COVERAGE",
+            required_draft_m=14.0,
+            min_cranes=5,
+            require_ukc_margin=False,
+            cargo_keywords=("reefer",),
+            window_start_utc="2026-12-04T08:00:00Z",
+            window_end_utc="2026-12-04T12:00:00Z",
+            top_k=5,
+        )
+        resp = self.search.search_single(q)
+        self.assertEqual(len(resp.hits), 2)
+        self.assertEqual(resp.hits[0].slot_key, "SLOT-FULL-COVER")
+        self.assertEqual(resp.hits[0].scores.window_coverage_tier, "FULL")
+        self.assertEqual(resp.hits[1].scores.window_coverage_tier, "SHORT")
+        self.assertLess(
+            resp.hits[1].scores.window_overlap_ratio,
+            self.config.search_full_window_coverage_ratio,
+        )
+
+    def test_quay_dispersion_leaves_room_for_other_quays(self) -> None:
+        """TRAP-57: 同码头候选扎堆时，前列仍须留出其他码头的可泊选择。"""
+        bursty = [
+            _slot(f"SLOT-Q1-{i:02d}", quay="Q1", berth=f"B{i + 1:02d}", imo=f"IMO98120{i:02d}",
+                  draft_m=10.2, cranes=5, reefer=600)
+            for i in range(5)
+        ]
+        others = [
+            _slot("SLOT-Q2-A", quay="Q2", berth="B05", imo="IMO9812101", draft_m=14.0, cranes=5, reefer=500),
+            _slot("SLOT-Q3-A", quay="Q3", berth="B09", imo="IMO9812102", draft_m=14.0, cranes=5, reefer=500),
+        ]
+        self._publish("v-dispersion", bursty + others)
+        q = BerthSearchQuery(
+            query_id="Q-DISPERSION",
+            required_draft_m=9.0,
+            min_cranes=3,
+            require_ukc_margin=False,
+            top_k=5,
+        )
+        resp = self.search.search_single(q)
+        quays = [h.quay_code for h in resp.hits]
+        self.assertEqual(len(quays), 5)
+        # 不允许任何码头连续占满超过 dispatch 上限的槽位
+        run = 1
+        max_run = 1
+        for prev, cur in zip(quays, quays[1:]):
+            run = run + 1 if cur == prev else 1
+            max_run = max(max_run, run)
+        self.assertLessEqual(max_run, self.config.search_quay_dispersion_max_run)
+        # 即使 Q1 候选明显更强，前列仍要为其他码头留出可泊选择
+        self.assertTrue({"Q2", "Q3"} & set(quays))
+
+    def test_cache_stale_hits_are_voided_after_epoch_extensions(self) -> None:
+        """TRAP-58: 上游发布/撤船/回滚推进 lock_version 后，旧缓存命中必须作废，再查反映最新档期。"""
+        slots = [_slot("SLOT-OLD", quay="Q1", berth="B01", draft_m=16.0, cranes=6, reefer=500)]
+        self._publish("v-cache-1", slots)
+        q = BerthSearchQuery(
+            query_id="Q-CACHE", required_draft_m=10.0, min_cranes=3,
+            require_ukc_margin=False, top_k=5,
+        )
+        first = self.search.search_single(q)
+        second = self.search.search_single(q)
+        self.assertEqual(first.to_dict(), second.to_dict())  # 同一世代命中可复用
+        self.assertEqual(len(first.hits), 1)
+
+        # 上游换编新船（发布新世代）后立刻再查：旧命中必须作废并反映新档期
+        s2 = [_slot("SLOT-NEW", quay="Q3", berth="B09", imo="IMO9899001", draft_m=16.0, cranes=6, reefer=500)]
+        self._publish("v-cache-2", s2)
+        after = self.search.search_single(q)
+        self.assertNotEqual(after.active_epoch_id, first.active_epoch_id)
+        self.assertEqual({h.slot_key for h in after.hits}, {"SLOT-NEW"})
+        self.assertNotIn("SLOT-OLD", {h.slot_key for h in after.hits})
+
+        # 定向撤船把新船标墓碑后，再查必须零命中而非返回撤船前的旧缓存
+        from dataclasses import replace
+
+        withdrawn = [replace(s2[0], is_tombstone=True)]
+        self._publish("v-cache-3", withdrawn)
+        after_wd = self.search.search_single(q)
+        self.assertEqual(len(after_wd.hits), 0)
+        self.assertIsNotNone(after_wd.empty_reason)
+
+        # 封港回滚到撤船前的世代后，可泊结果按回滚目标重建而非继续返回墓碑世代
+        ptr = self.catalog.get_active_pointer()
+        assert ptr is not None
+        self.catalog.switch_active_epoch(3, expected_lock_version=ptr.lock_version)
+        after_rb = self.search.search_single(q)
+        self.assertEqual({h.slot_key for h in after_rb.hits}, {"SLOT-NEW"})
+
+        # 显式失效入口可用且返回被清理的条数
+        self.assertGreaterEqual(self.search.invalidate_cache(), 0)
+
+    def test_cached_hit_revalidated_against_pointer_drift(self) -> None:
+        """TRAP-58: 缓存命中后若活跃指针被并发推进，旧命中必须在返回前丢弃并按最新世代重算。"""
+        from unittest import mock
+
+        from berth_slot_index.quay_epoch_catalog.contracts import ActiveEpochPointer
+
+        slots = [_slot("SLOT-BASE", quay="Q1", berth="B01", draft_m=16.0, cranes=6, reefer=500)]
+        self._publish("v-drift-1", slots)
+        base_epoch = next(
+            ep.epoch_id for ep in self.catalog.list_epochs() if ep.version_tag == "v-drift-1"
+        )
+        base_ptr = self.catalog.get_active_pointer()
+        assert base_ptr is not None
+        q = BerthSearchQuery(
+            query_id="Q-DRIFT", required_draft_m=10.0, min_cranes=3,
+            require_ukc_margin=False, top_k=5,
+        )
+        self.search.search_single(q)  # 预热 (base_epoch, base_lock) 缓存
+
+        s2 = [_slot("SLOT-DRIFT-NEW", quay="Q3", berth="B09", imo="IMO9899002", draft_m=16.0, cranes=6, reefer=500)]
+        self._publish("v-drift-2", s2)
+        real_ptr = self.catalog.get_active_pointer()
+        assert real_ptr is not None
+        stale_ptr = ActiveEpochPointer(
+            active_epoch_id=base_epoch,
+            lock_version=base_ptr.lock_version,
+            updated_utc="stub",
+        )
+
+        # 模拟撕裂读：首次读指针得到旧的 (e1,l1) 命中缓存，随后返回前核验读到新的指针
+        sequence = iter(
+            [stale_ptr, real_ptr, real_ptr]
+        )
+        with mock.patch.object(
+            self.catalog,
+            "get_active_pointer",
+            side_effect=lambda: next(sequence, real_ptr),
+        ):
+            resp = self.search.search_single(q)
+
+        self.assertEqual({h.slot_key for h in resp.hits}, {"SLOT-DRIFT-NEW"})
+        self.assertNotIn("SLOT-BASE", {h.slot_key for h in resp.hits})
+
 
 if __name__ == "__main__":
     unittest.main()

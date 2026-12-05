@@ -58,6 +58,8 @@ class FeatureScoreBreakdown:
     window_overlap_ratio: float
     fused_score: float
     calibrated_prob: float
+    window_overlap_seconds: float = 0.0
+    window_coverage_tier: str = "UNSPECIFIED"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +70,8 @@ class FeatureScoreBreakdown:
             "crane_fit": round(self.crane_fit, 6),
             "reefer_headroom": round(self.reefer_headroom, 6),
             "window_overlap_ratio": round(self.window_overlap_ratio, 6),
+            "window_overlap_seconds": round(self.window_overlap_seconds, 3),
+            "window_coverage_tier": self.window_coverage_tier,
             "fused_score": round(self.fused_score, 6),
             "calibrated_prob": round(self.calibrated_prob, 6),
         }

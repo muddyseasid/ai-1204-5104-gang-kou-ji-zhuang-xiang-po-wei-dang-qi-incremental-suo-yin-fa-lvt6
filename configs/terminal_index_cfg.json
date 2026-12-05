@@ -34,6 +34,10 @@
     "window_overlap": 0.10
   },
   "softmax_temperature": 1.0,
+  "search_policy": {
+    "full_window_coverage_ratio": 0.5,
+    "quay_dispersion_max_run": 2
+  },
   "compaction": {
     "retain_recent_epochs": 4,
     "tombstone_ratio_trigger": 0.20

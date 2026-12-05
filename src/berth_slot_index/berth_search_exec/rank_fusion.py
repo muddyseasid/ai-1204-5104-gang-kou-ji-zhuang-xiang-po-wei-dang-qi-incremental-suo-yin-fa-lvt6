@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 from berth_slot_index.core.quay_wal_store import TerminalIndexConfig, parse_utc_timestamp
 from berth_slot_index.draft_inverted_seg.contracts import InvertedSegmentSnapshot
@@ -90,6 +90,27 @@ def compute_bm25_score(
     return score
 
 
+def compute_window_overlap_seconds(
+    slot: BerthSlotSpec,
+    window_start_utc: str,
+    window_end_utc: str,
+) -> tuple[float, float]:
+    """返回目标靠泊窗与候选档期半开区间的 (有效重合秒数, 目标窗总秒数)。"""
+    q_start = parse_utc_timestamp(window_start_utc)
+    q_end = parse_utc_timestamp(window_end_utc)
+    q_dur = (q_end - q_start).total_seconds()
+    if q_dur <= 0.0:
+        return 0.0, 0.0
+    s_start = parse_utc_timestamp(slot.start_ts_utc)
+    s_end = parse_utc_timestamp(slot.end_ts_utc)
+    inter_start = max(q_start, s_start)
+    inter_end = min(q_end, s_end)
+    inter_sec = (inter_end - inter_start).total_seconds()
+    if inter_sec <= 0.0:
+        return 0.0, q_dur
+    return inter_sec, q_dur
+
+
 def compute_window_overlap_ratio(
     slot: BerthSlotSpec,
     window_start_utc: str | None,
@@ -98,17 +119,8 @@ def compute_window_overlap_ratio(
     """计算目标靠泊时间窗与候选泊位半开档期的重叠占比 ∈ [0, 1]。"""
     if not window_start_utc or not window_end_utc:
         return 1.0
-    q_start = parse_utc_timestamp(window_start_utc)
-    q_end = parse_utc_timestamp(window_end_utc)
-    q_dur = (q_end - q_start).total_seconds()
-    if q_dur <= 0.0:
-        return 0.0
-    s_start = parse_utc_timestamp(slot.start_ts_utc)
-    s_end = parse_utc_timestamp(slot.end_ts_utc)
-    inter_start = max(q_start, s_start)
-    inter_end = min(q_end, s_end)
-    inter_sec = (inter_end - inter_start).total_seconds()
-    if inter_sec <= 0.0:
+    inter_sec, q_dur = compute_window_overlap_seconds(slot, window_start_utc, window_end_utc)
+    if q_dur <= 0.0 or inter_sec <= 0.0:
         return 0.0
     return min(1.0, inter_sec / q_dur)
 
@@ -162,6 +174,7 @@ def _select_candidate_slots(
             return [], "NO_BERTH_IN_TIME_WINDOW"
 
     live_by_key = {slot.slot_key: slot for slot in live_slots}
+    min_overlap_sec = float(config.min_duration_minutes) * 60.0
     candidates: list[BerthSlotSpec] = []
     for key in sorted(posted_keys):
         slot = live_by_key.get(key)
@@ -174,13 +187,54 @@ def _select_candidate_slots(
         if slot.reefer_plugs < query.min_reefer_plugs:
             continue
         if query.window_start_utc and query.window_end_utc:
-            if compute_window_overlap_ratio(slot, query.window_start_utc, query.window_end_utc) <= 0.0:
+            # 擦边一秒不算可泊：有效重合不足最低作业时长门槛的档期直接剔除
+            inter_sec, _ = compute_window_overlap_seconds(
+                slot, query.window_start_utc, query.window_end_utc
+            )
+            if inter_sec < min_overlap_sec:
                 continue
         candidates.append(slot)
 
     if not candidates:
         return [], "NO_BERTH_MATCHES_CONSTRAINTS"
     return candidates, None
+
+
+def _apply_quay_dispersion(
+    ranked_rows: list[tuple[Any, ...]],
+    top_k: int,
+    max_same_quay_run: int,
+) -> list[tuple[Any, ...]]:
+    """在已按覆盖档位+融合得分排定的候选序列上做码头分散，保证前列不被同码头扎堆占满。
+
+    规则：从头扫描完整有序候选，若当前码头已在结果尾部连续出现 `max_same_quay_run` 次，
+    则跳过它、优先取其后首个不同码头的候选；只有在无其他码头候选可选时才允许继续同码头。
+    被跳过的候选保留在原相对位次之后，不会凭空消失（top_k 足够时可继续被取用）。
+    该变换仅重排已打分行的取样顺序，不改变任何行的 fused_score / calibrated_prob 计算，
+    因而严格保持单条与批量拼批结果一致（TRAP-43）。
+    """
+    if top_k <= 0 or max_same_quay_run <= 0:
+        return ranked_rows[: max(0, top_k)]
+    remaining = list(ranked_rows)
+    picked: list[tuple[Any, ...]] = []
+    run_quay: str | None = None
+    run_len = 0
+    while remaining and len(picked) < top_k:
+        chosen_idx = 0
+        if run_quay is not None and run_len >= max_same_quay_run:
+            for idx, row in enumerate(remaining):
+                if row[0].quay_code != run_quay:
+                    chosen_idx = idx
+                    break
+        chosen = remaining.pop(chosen_idx)
+        quay = chosen[0].quay_code
+        if quay == run_quay:
+            run_len += 1
+        else:
+            run_quay = quay
+            run_len = 1
+        picked.append(chosen)
+    return picked
 
 
 def execute_single_query(
@@ -237,11 +291,28 @@ def execute_single_query(
         else:
             reefer_headroom = min(1.0, slot.reefer_plugs / max(1.0, float(query.min_reefer_plugs * 1.5)))
 
-        overlap_ratio = compute_window_overlap_ratio(
-            slot,
-            query.window_start_utc,
-            query.window_end_utc,
-        )
+        overlap_sec, q_dur = (0.0, 0.0)
+        if query.window_start_utc and query.window_end_utc:
+            overlap_sec, q_dur = compute_window_overlap_seconds(
+                slot,
+                query.window_start_utc,
+                query.window_end_utc,
+            )
+            overlap_ratio = (
+                min(1.0, overlap_sec / q_dur) if q_dur > 0.0 and overlap_sec > 0.0 else 0.0
+            )
+            coverage_tier = (
+                "FULL"
+                if overlap_ratio >= config.search_full_window_coverage_ratio
+                else "SHORT"
+            )
+        else:
+            overlap_ratio = compute_window_overlap_ratio(
+                slot,
+                query.window_start_utc,
+                query.window_end_utc,
+            )
+            coverage_tier = "UNSPECIFIED"
 
         fused = (
             config.weight_bm25 * bm25_norm
@@ -262,19 +333,23 @@ def execute_single_query(
                 reefer_headroom,
                 overlap_ratio,
                 fused,
+                overlap_sec,
+                coverage_tier,
             )
         )
 
-    # 确定性平分决胜排序（TRAP-53）：先按融合得分降序，再按水深裕量降序、靠泊开始时间升序、slot_key 字典序
+    # 确定性排序（TRAP-53）：先按时间窗覆盖档位分层（重合充分的整段永远先于末段短档），
+    # 同层内再按融合得分降序、水深裕量降序、靠泊开始时间升序、slot_key 字典序决胜。
     scored_rows.sort(
         key=lambda row: (
+            0 if row[10] == "FULL" else (1 if row[10] == "SHORT" else 0),
             -round(row[8], 9),
             -round(row[3], 6),
             row[0].start_ts_utc,
             row[0].slot_key,
         )
     )
-    top_rows = scored_rows[: query.top_k]
+    top_rows = _apply_quay_dispersion(scored_rows, query.top_k, config.search_quay_dispersion_max_run)
     probs = stable_softmax_probabilities(
         [row[8] for row in top_rows],
         temperature=config.softmax_temperature,
@@ -293,6 +368,8 @@ def execute_single_query(
             window_overlap_ratio=row[7],
             fused_score=row[8],
             calibrated_prob=prob,
+            window_overlap_seconds=row[9],
+            window_coverage_tier=row[10],
         )
         hits.append(
             BerthSearchHit(
